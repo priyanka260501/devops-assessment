@@ -1,0 +1,45 @@
+-- =========================================
+-- Migration 002: Query optimization index
+-- =========================================
+--
+-- Target query:
+--
+-- SELECT org_id, status, COUNT(*), SUM(amount)
+-- FROM hotel_bookings
+-- WHERE city = 'delhi'
+--   AND created_at >= NOW() - INTERVAL '30 days'
+-- GROUP BY org_id, status;
+--
+-- Without an index, Postgres must sequentially scan the entire
+-- hotel_bookings table, filtering row-by-row on city and created_at,
+-- before it can even start grouping. As the table grows, this gets
+-- linearly slower.
+--
+-- A composite B-tree index on (city, created_at) lets Postgres:
+--   1. Jump straight to the 'delhi' rows using the index (equality match first)
+--   2. Within those, use the sorted created_at portion of the index to
+--      quickly bound the "last 30 days" range
+--   3. Only then hand off the small, already-filtered set of rows to be
+--      grouped by org_id/status and aggregated
+--
+-- Column order matters: city is listed first because it's an equality
+-- filter (WHERE city = 'delhi'), and equality columns should come before
+-- range columns in a composite index. created_at is second because it's
+-- a range filter (>= NOW() - INTERVAL '30 days'). This ordering lets
+-- Postgres use a single Index Range Scan instead of falling back to a
+-- full table scan or a less selective single-column index.
+
+CREATE INDEX IF NOT EXISTS idx_bookings_city_created_at
+    ON hotel_bookings (city, created_at);
+
+-- To verify improvement, run before and after adding this index:
+--
+-- EXPLAIN ANALYZE
+-- SELECT org_id, status, COUNT(*), SUM(amount)
+-- FROM hotel_bookings
+-- WHERE city = 'delhi'
+--   AND created_at >= NOW() - INTERVAL '30 days'
+-- GROUP BY org_id, status;
+--
+-- Before: "Seq Scan on hotel_bookings" with a Filter condition
+-- After:  "Index Range Scan using idx_bookings_city_created_at"
